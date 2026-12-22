@@ -1,0 +1,31 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="54" android:viewportHeight="54">
+    <!-- Bold 2x2 operator emblem optically centred inside the 36x36 adaptive icon safe zone -->
+    <!-- Top-left: plus (+) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#A6F4E5"
+        android:strokeWidth="2.9"
+        android:strokeLineCap="round"
+        android:pathData="M20.2,15.6L20.2,24.4M15.8,20.0L24.6,20.0" />
+    <!-- Top-right: minus (−) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#A6F4E5"
+        android:strokeWidth="2.9"
+        android:strokeLineCap="round"
+        android:pathData="M29.4,20.0L38.2,20.0" />
+    <!-- Bottom-left: multiply (×) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#A6F4E5"
+        android:strokeWidth="2.9"
+        android:strokeLineCap="round"
+        android:pathData="M16.9,30.7L23.5,37.3M23.5,30.7L16.9,37.3" />
+    <!-- Bottom-right: filled mint circle with negative-space equals (=) cutout -->
+    <path
+        android:fillColor="#A6F4E5"
+        android:fillType="evenOdd"
+        android:pathData="M33.8,28.1A5.9,5.9 0,1 1,33.79,28.1Z M30.6,31.4L37.0,31.4A1.0,1.0 0,0 1,37.0,33.4L30.6,33.4A1.0,1.0 0,0 1,30.6,31.4Z M30.6,34.7L37.0,34.7A1.0,1.0 0,0 1,37.0,36.7L30.6,36.7A1.0,1.0 0,0 1,30.6,34.7Z" />
+</vector>

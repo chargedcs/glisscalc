@@ -3,16 +3,24 @@ package dev.glisscalc.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
@@ -193,7 +202,7 @@ internal fun CalcHome(
             targetState = selectedTab,
             transitionSpec = {
                 val forward = targetState > initialState
-                (fadeIn(tween(180, easing = motion)) + slideInHorizontally(tween(220, easing = motion)) { if (forward) it / 8 else -it / 8 })
+                (fadeIn(tween(180, easing = motion)) + slideInHorizontally(tween(240, easing = motion)) { if (forward) it / 8 else -it / 8 })
                     .togetherWith(fadeOut(tween(140)) + slideOutHorizontally(tween(180)) { if (forward) -it / 10 else it / 10 })
             },
             label = "Glisscalc tab",
@@ -284,18 +293,8 @@ internal fun CalcHome(
                                 Spacer(Modifier.height(6.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     AngleUnit.entries.forEach { u ->
-                                        val selected = u == angleUnit
-                                        Box(
-                                            Modifier.clip(GlassPill)
-                                                .background(if (selected) colours.primary else colours.onSurface.copy(alpha = 0.08f))
-                                                .clickable(role = Role.RadioButton) { onAngleUnitChange(u) }
-                                                .padding(horizontal = 14.dp, vertical = 7.dp),
-                                        ) {
-                                            Text(
-                                                u.label,
-                                                style = type.labelMedium,
-                                                color = if (selected) colours.onPrimary else colours.onSurface,
-                                            )
+                                        AnimatedSettingPill(label = u.label, selected = u == angleUnit) {
+                                            onAngleUnitChange(u)
                                         }
                                     }
                                 }
@@ -304,18 +303,8 @@ internal fun CalcHome(
                                 Spacer(Modifier.height(6.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     listOf(0 to "Auto", 6 to "6", 10 to "10", 15 to "15").forEach { (p, label) ->
-                                        val selected = precision == p
-                                        Box(
-                                            Modifier.clip(GlassPill)
-                                                .background(if (selected) colours.primary else colours.onSurface.copy(alpha = 0.08f))
-                                                .clickable(role = Role.RadioButton) { onPrecisionChange(p) }
-                                                .padding(horizontal = 14.dp, vertical = 7.dp),
-                                        ) {
-                                            Text(
-                                                label,
-                                                style = type.labelMedium,
-                                                color = if (selected) colours.onPrimary else colours.onSurface,
-                                            )
+                                        AnimatedSettingPill(label = label, selected = precision == p) {
+                                            onPrecisionChange(p)
                                         }
                                     }
                                 }
@@ -348,8 +337,8 @@ internal fun CalcHome(
         // Universal Search Overlay (History, Constants, Units)
         AnimatedVisibility(
             visible = searching,
-            enter = fadeIn(tween(150)),
-            exit = fadeOut(tween(120)),
+            enter = fadeIn(tween(170)) + slideInVertically(tween(220, easing = motion)) { it / 16 },
+            exit = fadeOut(tween(130)) + slideOutVertically(tween(160)) { it / 18 },
         ) {
             SearchOverlay(
                 query = query,
@@ -381,8 +370,8 @@ internal fun CalcHome(
         }
 
         TopScrollScrim(topInset = topInset, alpha = if (searching) 1f else scrimAlpha, modifier = Modifier.align(Alignment.TopCenter))
-        // Extra opaque bottom fade in light mode so scrolled converter digits never bleed under the floating dock
-        if (!isDark && selectedTab == 1 && !searching) {
+        // Extra opaque bottom fade in light mode so scrolled rows never bleed under the floating dock
+        if (!isDark && selectedTab in 1..3 && !searching) {
             Box(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -425,8 +414,8 @@ internal fun CalcHome(
 
         AnimatedVisibility(
             visible = historyOpen,
-            enter = fadeIn(tween(160)),
-            exit = fadeOut(tween(120)),
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.95f, animationSpec = spring(dampingRatio = 0.80f, stiffness = 420f)) + slideInVertically(spring(dampingRatio = 0.82f, stiffness = 400f)) { it / 12 },
+            exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.96f, animationSpec = tween(130)) + slideOutVertically(tween(150)) { it / 14 },
         ) {
             HistoryOverlaySheet(
                 history = history,
@@ -444,6 +433,46 @@ internal fun CalcHome(
                 onClearAll = onClearAllHistory,
             )
         }
+    }
+}
+
+@Composable
+private fun AnimatedSettingPill(label: String, selected: Boolean, onClick: () -> Unit) {
+    val colours = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.92f else 1f,
+        spring(dampingRatio = 0.72f, stiffness = 480f),
+        label = "Setting pill scale",
+    )
+    val bg by animateColorAsState(
+        if (selected) colours.primary else colours.onSurface.copy(alpha = 0.08f),
+        tween(180),
+        label = "Setting pill bg",
+    )
+    val fg by animateColorAsState(
+        if (selected) colours.onPrimary else colours.onSurface,
+        tween(180),
+        label = "Setting pill fg",
+    )
+    Box(
+        Modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(GlassPill)
+            .background(bg)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = fg)
     }
 }
 
@@ -481,15 +510,15 @@ private fun SearchOverlay(
             .background(colours.background.copy(alpha = if (isDark) 0.94f else 0.96f))
             .navigationBarsPadding()
             .imePadding(),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = topPadding, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = topPadding, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item(key = "search-title") {
             Text(
                 "Search",
                 style = type.displaySmall,
                 color = colours.onBackground,
-                modifier = Modifier.padding(start = 4.dp, bottom = 4.dp).semantics { heading() },
+                modifier = Modifier.padding(start = 2.dp, bottom = 4.dp).semantics { heading() },
             )
         }
         if (matchedHistory.isNotEmpty()) {
@@ -501,6 +530,7 @@ private fun SearchOverlay(
                     title = entry.expression,
                     subtitle = "= ${entry.result}",
                     accent = colours.primary,
+                    modifier = Modifier.animateItem(),
                     onClick = { onSelectHistory(entry) },
                 )
             }
@@ -514,6 +544,7 @@ private fun SearchOverlay(
                     title = "${c.symbol}  ${c.name}",
                     subtitle = "${c.valueText} · ${c.description}",
                     accent = colours.primary,
+                    modifier = Modifier.animateItem(),
                     onClick = { onSelectConstant(c.insertText) },
                 )
             }
@@ -527,6 +558,7 @@ private fun SearchOverlay(
                     title = "${m.unit.name} (${m.unit.symbol})",
                     subtitle = m.category.name,
                     accent = colours.primary,
+                    modifier = Modifier.animateItem(),
                     onClick = { onSelectUnit(m.category.id, m.unit.id) },
                 )
             }
@@ -545,15 +577,36 @@ private fun SearchOverlay(
 }
 
 @Composable
-private fun SearchRowCard(title: String, subtitle: String, accent: Color, onClick: () -> Unit) {
+private fun SearchRowCard(
+    title: String,
+    subtitle: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val colours = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.975f else 1f,
+        spring(dampingRatio = 0.74f, stiffness = 460f),
+        label = "Search row scale",
+    )
     Column(
-        Modifier.fillMaxWidth()
+        modifier.fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(18.dp))
-            .background(colours.surface.copy(alpha = 0.68f))
-            .border(0.8.dp, colours.outlineVariant.copy(alpha = 0.40f), RoundedCornerShape(18.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .background(colours.surface.copy(alpha = 0.56f))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
             .padding(horizontal = 14.dp, vertical = 11.dp),
     ) {
         Text(title, style = type.bodyLarge, color = colours.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -4,13 +4,21 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +39,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -42,7 +51,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,9 +62,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -63,13 +80,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeInput
@@ -89,8 +104,13 @@ import dev.glisscalc.calc.ProgrammerEngine
 import dev.glisscalc.calc.WordSize
 import java.math.BigDecimal
 import java.math.BigInteger
+import java.math.MathContext
+import java.math.RoundingMode
+import kotlinx.coroutines.delay
 
 private enum class CalcMode { Scientific, Programmer }
+
+private val OP_CHARS = setOf('+', '−', '×', '÷', '^', '%', '!')
 
 @Composable
 internal fun CalculatorTab(
@@ -125,7 +145,9 @@ internal fun CalculatorTab(
     var showFraction by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var justEvaluated by remember { mutableStateOf(false) }
-    var copiedPulse by remember { mutableStateOf(false) }
+    var previousExpression by remember { mutableStateOf<String?>(null) }
+    var evalPulse by remember { mutableIntStateOf(0) }
+    var copiedPulse by remember { mutableIntStateOf(0) }
 
     // Programmer state
     var progBase by remember { mutableStateOf(NumBase.Hex) }
@@ -136,6 +158,25 @@ internal fun CalculatorTab(
     var progOp by remember { mutableStateOf<BitOp?>(null) }
     var progFreshEntry by remember { mutableStateOf(true) }
 
+    // Shimmer pulse decays smoothly when = commits a result
+    val resultFlash = remember { Animatable(0f) }
+    LaunchedEffect(evalPulse) {
+        if (evalPulse > 0) {
+            resultFlash.snapTo(1f)
+            resultFlash.animateTo(0f, tween(420))
+        }
+    }
+
+    // Auto-dismiss transient Copied toast pill
+    var showCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedPulse) {
+        if (copiedPulse > 0) {
+            showCopied = true
+            delay(1400L)
+            showCopied = false
+        }
+    }
+
     fun clickHaptic() {
         if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
@@ -144,7 +185,7 @@ internal fun CalculatorTab(
         val cm = context.getSystemService(ClipboardManager::class.java)
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))
         clickHaptic()
-        copiedPulse = true
+        copiedPulse++
     }
 
     val liveEval = remember(expression, angleUnit, lastAnswer) {
@@ -166,8 +207,12 @@ internal fun CalculatorTab(
     fun appendToken(token: String, replaceOnFresh: Boolean = false) {
         clickHaptic()
         errorMessage = null
-        copiedPulse = false
-        val base = if (justEvaluated && replaceOnFresh) "" else expression
+        val base = if (justEvaluated && replaceOnFresh) {
+            previousExpression = null
+            ""
+        } else {
+            expression
+        }
         justEvaluated = false
         onExpressionChange(base + token)
     }
@@ -175,7 +220,6 @@ internal fun CalculatorTab(
     fun appendOperator(op: String) {
         clickHaptic()
         errorMessage = null
-        copiedPulse = false
         justEvaluated = false
         if (expression.isEmpty()) {
             if (op == "−") onExpressionChange("−")
@@ -207,12 +251,15 @@ internal fun CalculatorTab(
         when (val result = MathEngine.evaluate(expression, angleUnit = angleUnit, ans = lastAnswer, autoCloseParens = true)) {
             is EvalResult.Value -> {
                 val formatted = MathEngine.formatNumber(result.decimal, precision = precision, grouping = groupingEnabled)
+                previousExpression = expression
                 onLastAnswerChange(result.decimal)
                 onRecordHistory(expression, formatted)
-                onExpressionChange(result.decimal.round(java.math.MathContext(if (precision <= 0) 12 else precision, java.math.RoundingMode.HALF_UP)).stripTrailingZeros().toPlainString())
+                val sigFigs = if (precision <= 0) 12 else precision
+                onExpressionChange(result.decimal.round(MathContext(sigFigs, RoundingMode.HALF_UP)).stripTrailingZeros().toPlainString())
                 errorMessage = null
                 justEvaluated = true
                 showFraction = false
+                evalPulse++
             }
             is EvalResult.Error -> {
                 errorMessage = result.message
@@ -236,7 +283,7 @@ internal fun CalculatorTab(
         errorMessage = null
         justEvaluated = false
         showFraction = false
-        copiedPulse = false
+        previousExpression = null
         onExpressionChange("")
     }
 
@@ -245,13 +292,13 @@ internal fun CalculatorTab(
             .fillMaxSize()
             .navigationBarsPadding()
             .padding(
-                start = if (compact) 12.dp else 18.dp,
-                end = if (compact) 12.dp else 18.dp,
+                start = if (compact) 14.dp else 20.dp,
+                end = if (compact) 14.dp else 20.dp,
                 top = topPadding,
                 bottom = if (compact) 84.dp else 94.dp,
             ),
     ) {
-        // Top segmented bar + History pill
+        // Calm single top bar
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -267,242 +314,388 @@ internal fun CalculatorTab(
                 },
                 modifier = Modifier.weight(1f),
             )
+            val histInteraction = remember { MutableInteractionSource() }
+            val histPressed by histInteraction.collectIsPressedAsState()
+            val histScale by animateFloatAsState(
+                if (histPressed) 0.90f else 1f,
+                spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+                label = "History scale",
+            )
             Box(
                 Modifier
-                    .height(44.dp)
-                    .clip(GlassPill)
-                    .background(colours.surface.copy(alpha = if (isFrosted) 0.72f else 0.46f))
-                    .border(
-                        0.9.dp,
-                        Brush.linearGradient(
-                            listOf(
-                                Color.White.copy(alpha = if (isDark) 0.24f else 0.70f),
-                                colours.outlineVariant.copy(alpha = 0.40f),
-                            ),
-                        ),
-                        GlassPill,
+                    .size(44.dp)
+                    .graphicsLayer {
+                        scaleX = histScale
+                        scaleY = histScale
+                    }
+                    .clip(CircleShape)
+                    .background(colours.surface.copy(alpha = if (isFrosted) 0.64f else 0.34f))
+                    .clickable(
+                        interactionSource = histInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = { clickHaptic(); onOpenHistory() },
                     )
-                    .clickable(role = Role.Button, onClick = { clickHaptic(); onOpenHistory() })
-                    .padding(horizontal = 13.dp)
                     .semantics { contentDescription = "History" },
                 contentAlignment = Alignment.Center,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Glyph(Symbol.Recents, null, colours.onBackground, size = 18.dp)
-                    if (history.isNotEmpty()) {
-                        Text(
-                            history.size.toString(),
-                            style = type.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = colours.primary,
-                        )
-                    }
+                Glyph(Symbol.Recents, null, colours.onBackground, size = 19.dp)
+                if (history.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(9.dp)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(colours.primary),
+                    )
                 }
             }
         }
 
-        Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
+        Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
 
         AnimatedContent(
             targetState = mode,
-            transitionSpec = { fadeIn() togetherWith fadeOut() },
+            transitionSpec = {
+                (fadeIn(tween(200)) + slideInVertically(tween(220)) { it / 28 })
+                    .togetherWith(fadeOut(tween(140)))
+            },
             label = "Calculator mode",
             modifier = Modifier.weight(1f),
         ) { currentMode ->
             if (currentMode == CalcMode.Scientific) {
                 Column(Modifier.fillMaxSize()) {
-                    // Display Glass Card
-                    val panelBg = if (isFrosted) {
-                        colours.surface.copy(alpha = if (isDark) 0.74f else 0.82f)
-                    } else {
-                        colours.surface.copy(alpha = if (isDark) 0.48f else 0.62f)
-                    }
-                    val rimBrush = Brush.linearGradient(
-                        listOf(
-                            Color.White.copy(alpha = if (isDark) 0.26f else 0.78f),
-                            colours.primary.copy(alpha = if (isDark) 0.24f else 0.18f),
-                            Color.White.copy(alpha = if (isDark) 0.08f else 0.36f),
-                        ),
-                    )
+                    // Frameless, serene floating display stage directly over the atmosphere
                     Column(
                         Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .clip(RoundedCornerShape(28.dp))
-                            .background(panelBg)
-                            .border(1.dp, rimBrush, RoundedCornerShape(28.dp))
-                            .padding(horizontal = 16.dp, vertical = if (compact) 10.dp else 14.dp),
+                            .padding(horizontal = 4.dp, vertical = if (compact) 6.dp else 10.dp),
                         verticalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        // Top micro-pills row
+                        // Whisper-quiet contextual strip
                         Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            CalcBadgePill(angleUnit.shortLabel, highlighted = true) {
-                                clickHaptic()
-                                onCycleAngleUnit()
-                            }
-                            CalcBadgePill(if (sciOpen) "Sci ▴" else "Sci ▾", highlighted = sciOpen) {
-                                clickHaptic()
-                                sciOpen = !sciOpen
-                            }
-                            if (liveFraction != null) {
-                                CalcBadgePill(if (showFraction) "DEC" else "FRAC", highlighted = showFraction) {
-                                    clickHaptic()
-                                    showFraction = !showFraction
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                MinimalGhostPill(highlighted = false, onClick = { clickHaptic(); onCycleAngleUnit() }) {
+                                    AnimatedContent(
+                                        targetState = angleUnit.shortLabel,
+                                        transitionSpec = {
+                                            (fadeIn(tween(150)) + slideInVertically(tween(160)) { it / 2 })
+                                                .togetherWith(fadeOut(tween(110)) + slideOutVertically(tween(130)) { -it / 2 })
+                                        },
+                                        label = "Angle unit flip",
+                                    ) { label ->
+                                        Text(label, style = type.labelMedium, color = colours.primary)
+                                    }
+                                }
+                                MinimalGhostPill(highlighted = sciOpen, onClick = { clickHaptic(); sciOpen = !sciOpen }) {
+                                    Text(
+                                        if (sciOpen) "Sci ▴" else "Sci ▾",
+                                        style = type.labelMedium,
+                                        color = if (sciOpen) colours.primary else colours.onSurfaceVariant,
+                                    )
+                                }
+                                AnimatedVisibility(
+                                    visible = memoryValue.compareTo(BigDecimal.ZERO) != 0,
+                                    enter = fadeIn() + scaleIn(initialScale = 0.8f),
+                                    exit = fadeOut() + scaleOut(targetScale = 0.8f),
+                                ) {
+                                    MinimalGhostPill(
+                                        highlighted = true,
+                                        onClick = { appendToken(memoryValue.stripTrailingZeros().toPlainString(), replaceOnFresh = true) },
+                                    ) {
+                                        Text("M", style = type.labelMedium, color = colours.primary)
+                                    }
                                 }
                             }
-                            if (memoryValue.compareTo(BigDecimal.ZERO) != 0) {
-                                CalcBadgePill("M", highlighted = true) {
-                                    appendToken(memoryValue.stripTrailingZeros().toPlainString(), replaceOnFresh = true)
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                AnimatedVisibility(
+                                    visible = liveFraction != null,
+                                    enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                                    exit = fadeOut() + scaleOut(targetScale = 0.85f),
+                                ) {
+                                    MinimalGhostPill(highlighted = showFraction, onClick = { clickHaptic(); showFraction = !showFraction }) {
+                                        AnimatedContent(
+                                            targetState = if (showFraction) "DEC" else "FRAC",
+                                            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+                                            label = "Frac dec flip",
+                                        ) { lbl ->
+                                            Text(lbl, style = type.labelMedium, color = if (showFraction) colours.primary else colours.onSurfaceVariant)
+                                        }
+                                    }
                                 }
-                            }
-                            if (expression.isNotEmpty() || liveFormatted.isNotEmpty()) {
-                                CalcBadgePill(if (copiedPulse) "Copied" else "Copy", highlighted = false) {
-                                    copyText(liveFormatted.ifEmpty { expression }, "Result")
+                                AnimatedVisibility(
+                                    visible = showCopied,
+                                    enter = fadeIn(tween(160)) + slideInVertically { -it / 2 } + scaleIn(initialScale = 0.9f),
+                                    exit = fadeOut(tween(220)) + scaleOut(targetScale = 0.9f),
+                                ) {
+                                    Box(
+                                        Modifier.clip(GlassPill)
+                                            .background(colours.primary.copy(alpha = 0.18f))
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text("Copied", style = type.labelMedium, color = colours.primary)
+                                    }
                                 }
                             }
                         }
 
-                        // Expression + live preview + Backspace button
+                        // Hero readout area anchored cleanly above the keypad
                         Column(
                             Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.End,
                         ) {
+                            // Previous committed expression floats upward serenely
+                            AnimatedVisibility(
+                                visible = previousExpression != null,
+                                enter = fadeIn(tween(220)) + slideInVertically(tween(260)) { it / 2 },
+                                exit = fadeOut(tween(140)),
+                            ) {
+                                Text(
+                                    text = previousExpression.orEmpty(),
+                                    style = type.bodyMedium.copy(
+                                        fontSize = if (compact) 14.sp else 16.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = colours.onSurfaceVariant.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(bottom = 4.dp, end = 4.dp),
+                                )
+                            }
+
+                            val targetFontSize = when {
+                                compact && expression.length > 14 -> 26f
+                                compact -> 34f
+                                expression.length > 18 -> 28f
+                                expression.length > 12 -> 38f
+                                expression.length > 8 -> 48f
+                                else -> 56f
+                            }
+                            val animatedSizeSp by animateFloatAsState(
+                                targetValue = targetFontSize,
+                                animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                                label = "Expression size",
+                            )
+                            val exprColour = lerp(colours.onBackground, colours.primary, resultFlash.value * 0.65f)
+
                             Row(
                                 Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.End,
                             ) {
                                 val exprScroll = rememberScrollState(Int.MAX_VALUE)
-                                Box(
-                                    Modifier.weight(1f).horizontalScroll(exprScroll),
-                                    contentAlignment = Alignment.CenterEnd,
-                                ) {
-                                    val exprFontSize = when {
-                                        compact && expression.length > 14 -> 22.sp
-                                        compact -> 28.sp
-                                        expression.length > 18 -> 26.sp
-                                        expression.length > 12 -> 33.sp
-                                        else -> 42.sp
-                                    }
-                                    Text(
-                                        text = if (expression.isEmpty()) AnnotatedString("0") else highlightOperators(expression, colours.primary),
-                                        style = type.displaySmall.copy(
-                                            fontSize = exprFontSize,
-                                            lineHeight = exprFontSize * 1.12f,
-                                            fontWeight = FontWeight(480),
-                                            fontFeatureSettings = "tnum",
-                                        ),
-                                        color = if (expression.isEmpty()) colours.onSurfaceVariant.copy(alpha = 0.45f) else colours.onBackground,
-                                        maxLines = 1,
-                                        textAlign = TextAlign.End,
-                                    )
+                                LaunchedEffect(expression.length) {
+                                    exprScroll.animateScrollTo(exprScroll.maxValue, tween(160))
                                 }
                                 Box(
                                     Modifier
-                                        .size(if (compact) 36.dp else 40.dp)
-                                        .clip(CircleShape)
-                                        .background(colours.onSurface.copy(alpha = 0.08f))
-                                        .combinedClickable(
-                                            onClick = { backspace() },
-                                            onLongClick = { clearAll() },
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            enabled = expression.isNotEmpty() || liveFormatted.isNotEmpty(),
+                                            onClick = { copyText(liveFormatted.ifEmpty { expression }, "Result") },
                                         )
-                                        .semantics { contentDescription = "Backspace" },
-                                    contentAlignment = Alignment.Center,
+                                        .horizontalScroll(exprScroll)
+                                        .padding(vertical = 2.dp),
+                                    contentAlignment = Alignment.CenterEnd,
                                 ) {
-                                    Glyph(Symbol.Backspace, null, colours.onSurface.copy(alpha = 0.78f), size = 19.dp)
+                                    if (justEvaluated) {
+                                        AnimatedContent(
+                                            targetState = evalPulse to (if (showFraction && liveFraction != null) liveFraction else expression),
+                                            transitionSpec = {
+                                                (fadeIn(tween(240)) +
+                                                    scaleIn(initialScale = 0.86f, animationSpec = spring(dampingRatio = 0.70f, stiffness = 420f)) +
+                                                    slideInVertically(spring(dampingRatio = 0.74f, stiffness = 420f)) { it / 3 })
+                                                    .togetherWith(fadeOut(tween(110)))
+                                            },
+                                            label = "Equals reveal",
+                                        ) { (_, text) ->
+                                            Text(
+                                                text = text,
+                                                style = type.displaySmall.copy(
+                                                    fontSize = animatedSizeSp.sp,
+                                                    lineHeight = (animatedSizeSp * 1.08f).sp,
+                                                    fontWeight = FontWeight(500),
+                                                    fontFeatureSettings = "tnum",
+                                                    letterSpacing = (-1.2).sp,
+                                                ),
+                                                color = exprColour,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    } else {
+                                        AnimatedExpressionTokens(
+                                            expression = expression,
+                                            fontSize = animatedSizeSp.sp,
+                                            textColour = exprColour,
+                                            accentColour = colours.primary,
+                                            placeholderColour = colours.onSurfaceVariant.copy(alpha = 0.34f),
+                                        )
+                                    }
+                                }
+
+                                AnimatedVisibility(
+                                    visible = expression.isNotEmpty(),
+                                    enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.75f),
+                                    exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.75f),
+                                ) {
+                                    val bsInteraction = remember { MutableInteractionSource() }
+                                    val bsPressed by bsInteraction.collectIsPressedAsState()
+                                    val bsScale by animateFloatAsState(
+                                        if (bsPressed) 0.84f else 1f,
+                                        spring(dampingRatio = 0.68f, stiffness = 500f),
+                                        label = "Backspace scale",
+                                    )
+                                    Box(
+                                        Modifier
+                                            .padding(start = 6.dp)
+                                            .size(if (compact) 36.dp else 40.dp)
+                                            .graphicsLayer {
+                                                scaleX = bsScale
+                                                scaleY = bsScale
+                                            }
+                                            .clip(CircleShape)
+                                            .combinedClickable(
+                                                interactionSource = bsInteraction,
+                                                indication = null,
+                                                onClick = { backspace() },
+                                                onLongClick = { clearAll() },
+                                            )
+                                            .semantics { contentDescription = "Backspace" },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Glyph(Symbol.Backspace, null, colours.onSurface.copy(alpha = 0.62f), size = 20.dp)
+                                    }
                                 }
                             }
+
                             Spacer(Modifier.height(if (compact) 2.dp else 6.dp))
-                            val previewText = errorMessage ?: if (expression.isNotBlank() && !justEvaluated) liveFormatted else if (showFraction && liveFraction != null) liveFraction else ""
-                            Text(
-                                text = previewText,
-                                style = type.headlineSmall.copy(
-                                    fontSize = if (compact) 18.sp else 23.sp,
-                                    fontWeight = FontWeight(460),
-                                    fontFeatureSettings = "tnum",
-                                ),
-                                color = if (errorMessage != null) colours.error else colours.primary.copy(alpha = 0.88f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.End,
+                            val previewText = errorMessage
+                                ?: if (expression.isNotBlank() && !justEvaluated) liveFormatted
+                                else if (showFraction && liveFraction != null) liveFraction
+                                else ""
+                            AnimatedContent(
+                                targetState = previewText,
+                                transitionSpec = {
+                                    (fadeIn(tween(160)) + slideInVertically(tween(180)) { it / 2 })
+                                        .togetherWith(fadeOut(tween(100)) + slideOutVertically(tween(120)) { -it / 3 })
+                                },
+                                label = "Live preview",
                                 modifier = Modifier.fillMaxWidth(),
-                            )
+                            ) { text ->
+                                Text(
+                                    text = text,
+                                    style = type.headlineSmall.copy(
+                                        fontSize = if (compact) 18.sp else 24.sp,
+                                        fontWeight = FontWeight(450),
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = if (errorMessage != null) colours.error else colours.primary.copy(alpha = 0.84f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.fillMaxWidth().padding(end = if (expression.isNotEmpty()) 4.dp else 0.dp),
+                                )
+                            }
                         }
                     }
 
-                    // Collapsible Scientific Drawer
+                    // Collapsible Scientific Drawer with animated 2nd page flip
                     AnimatedVisibility(
                         visible = sciOpen,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
+                        enter = expandVertically(spring(dampingRatio = 0.82f, stiffness = 420f)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(spring(dampingRatio = 0.88f, stiffness = 480f)) + fadeOut(tween(120)),
                     ) {
-                        Column(
-                            Modifier.fillMaxWidth().padding(top = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            val row1 = if (!secondPage) {
-                                listOf(
-                                    "2nd" to { secondPage = !secondPage; clickHaptic() },
-                                    "sin" to { appendToken("sin(") },
-                                    "cos" to { appendToken("cos(") },
-                                    "tan" to { appendToken("tan(") },
-                                    "ln" to { appendToken("ln(") },
-                                    "log" to { appendToken("log(") },
-                                )
-                            } else {
-                                listOf(
-                                    "2nd" to { secondPage = !secondPage; clickHaptic() },
-                                    "asin" to { appendToken("asin(") },
-                                    "acos" to { appendToken("acos(") },
-                                    "atan" to { appendToken("atan(") },
-                                    "eˣ" to { appendToken("exp(") },
-                                    "10ˣ" to { appendToken("10^") },
-                                )
+                        AnimatedContent(
+                            targetState = secondPage,
+                            transitionSpec = {
+                                (fadeIn(tween(160)) + slideInVertically(tween(180)) { if (targetState) it / 2 else -it / 2 })
+                                    .togetherWith(fadeOut(tween(110)))
+                            },
+                            label = "Sci drawer page",
+                        ) { isSecond ->
+                            Column(
+                                Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                val row1 = if (!isSecond) {
+                                    listOf(
+                                        "2nd" to { secondPage = !secondPage; clickHaptic() },
+                                        "sin" to { appendToken("sin(") },
+                                        "cos" to { appendToken("cos(") },
+                                        "tan" to { appendToken("tan(") },
+                                        "ln" to { appendToken("ln(") },
+                                        "log" to { appendToken("log(") },
+                                    )
+                                } else {
+                                    listOf(
+                                        "2nd" to { secondPage = !secondPage; clickHaptic() },
+                                        "asin" to { appendToken("asin(") },
+                                        "acos" to { appendToken("acos(") },
+                                        "atan" to { appendToken("atan(") },
+                                        "eˣ" to { appendToken("exp(") },
+                                        "10ˣ" to { appendToken("10^") },
+                                    )
+                                }
+                                val row2 = if (!isSecond) {
+                                    listOf(
+                                        "√" to { appendToken("√(") },
+                                        "x²" to { appendToken("²") },
+                                        "xʸ" to { appendToken("^") },
+                                        "π" to { appendToken("π", replaceOnFresh = true) },
+                                        "e" to { appendToken("e", replaceOnFresh = true) },
+                                        "n!" to { appendToken("!") },
+                                    )
+                                } else {
+                                    listOf(
+                                        "∛" to { appendToken("∛(") },
+                                        "x³" to { appendToken("³") },
+                                        "Ans" to { appendToken("Ans", replaceOnFresh = true) },
+                                        "MC" to { clickHaptic(); onMemoryValueChange(BigDecimal.ZERO) },
+                                        "MR" to { appendToken(memoryValue.stripTrailingZeros().toPlainString(), replaceOnFresh = true) },
+                                        "M+" to {
+                                            clickHaptic()
+                                            val addVal = liveDecimal ?: lastAnswer
+                                            onMemoryValueChange(memoryValue.add(addVal))
+                                        },
+                                    )
+                                }
+                                SciChipRow(row1, secondActive = isSecond)
+                                SciChipRow(row2, secondActive = false)
                             }
-                            val row2 = if (!secondPage) {
-                                listOf(
-                                    "√" to { appendToken("√(") },
-                                    "x²" to { appendToken("²") },
-                                    "xʸ" to { appendToken("^") },
-                                    "π" to { appendToken("π", replaceOnFresh = true) },
-                                    "e" to { appendToken("e", replaceOnFresh = true) },
-                                    "n!" to { appendToken("!") },
-                                )
-                            } else {
-                                listOf(
-                                    "∛" to { appendToken("∛(") },
-                                    "x³" to { appendToken("³") },
-                                    "Ans" to { appendToken("Ans", replaceOnFresh = true) },
-                                    "MC" to { clickHaptic(); onMemoryValueChange(BigDecimal.ZERO) },
-                                    "MR" to { appendToken(memoryValue.stripTrailingZeros().toPlainString(), replaceOnFresh = true) },
-                                    "M+" to {
-                                        clickHaptic()
-                                        val addVal = liveDecimal ?: lastAnswer
-                                        onMemoryValueChange(memoryValue.add(addVal))
-                                    },
-                                )
-                            }
-                            SciChipRow(row1, secondActive = secondPage)
-                            SciChipRow(row2, secondActive = false)
                         }
                     }
 
-                    Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
+                    Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
 
-                    // 4x5 Luminous Glass Keypad (zero per-key Haze passes)
-                    val gap = if (compact) 7.dp else 10.dp
-                    val keyHeight = when {
+                    // Sculpted, airy 4x5 glass keypad with smooth animated height
+                    val gap = if (compact) 8.dp else 11.dp
+                    val targetKeyHeight = when {
                         compact && sciOpen -> 44.dp
-                        compact -> 50.dp
-                        sciOpen -> 54.dp
-                        else -> 64.dp
+                        compact -> 52.dp
+                        sciOpen -> 55.dp
+                        else -> 66.dp
                     }
+                    val keyHeight by animateDpAsState(
+                        targetValue = targetKeyHeight,
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                        label = "Keypad height",
+                    )
                     val keypadRows = listOf(
                         listOf(
                             CalcKeySpec(if (expression.isEmpty()) "AC" else "C", KeyTone.Utility) { clearAll() },
@@ -570,19 +763,7 @@ internal fun CalculatorTab(
                     }
                 }
             } else {
-                // PROGRAMMER MODE
-                val panelBg = if (isFrosted) {
-                    colours.surface.copy(alpha = if (isDark) 0.74f else 0.82f)
-                } else {
-                    colours.surface.copy(alpha = if (isDark) 0.50f else 0.64f)
-                }
-                val rimBrush = Brush.linearGradient(
-                    listOf(
-                        Color.White.copy(alpha = if (isDark) 0.24f else 0.72f),
-                        colours.primary.copy(alpha = 0.20f),
-                    ),
-                )
-
+                // FRAMELESS, ANIMATED PROGRAMMER MODE
                 fun applyProgOp(nextOp: BitOp) {
                     clickHaptic()
                     val pending = progPending
@@ -624,68 +805,117 @@ internal fun CalculatorTab(
 
                 Column(
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // 4 Radix Cards
+                    // Open frameless radix stack with smooth active highlight & animated digits
                     Column(
-                        Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(panelBg)
-                            .border(1.dp, rimBrush, RoundedCornerShape(22.dp))
-                            .padding(10.dp),
+                        Modifier.fillMaxWidth().padding(vertical = 2.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         NumBase.entries.forEach { base ->
                             val selected = base == progBase
                             val formatted = ProgrammerEngine.format(progCurrent, base, progWordSize, progSigned)
+                            val rowBg by animateColorAsState(
+                                targetValue = if (selected) colours.primary.copy(alpha = if (isDark) 0.16f else 0.12f) else Color.Transparent,
+                                animationSpec = tween(180),
+                                label = "Radix bg",
+                            )
+                            val labelCol by animateColorAsState(
+                                targetValue = if (selected) colours.primary else colours.onSurfaceVariant,
+                                animationSpec = tween(180),
+                                label = "Radix label",
+                            )
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (selected) colours.primary.copy(alpha = if (isDark) 0.20f else 0.14f) else Color.Transparent)
-                                    .clickable {
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(rowBg)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) {
                                         clickHaptic()
                                         progBase = base
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 Text(
                                     base.label,
                                     style = type.labelMedium,
-                                    color = if (selected) colours.primary else colours.onSurfaceVariant,
+                                    color = labelCol,
                                     modifier = Modifier.widthIn(min = 34.dp),
                                 )
-                                Text(
-                                    formatted,
-                                    style = type.bodyLarge.copy(
-                                        fontSize = if (base == NumBase.Bin) 13.sp else 16.sp,
-                                        fontWeight = FontWeight(if (selected) 640 else 460),
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                    color = if (selected) colours.onBackground else colours.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                AnimatedContent(
+                                    targetState = formatted,
+                                    transitionSpec = {
+                                        (fadeIn(tween(150)) + slideInVertically(tween(160)) { it / 3 })
+                                            .togetherWith(fadeOut(tween(90)))
+                                    },
+                                    label = "Radix value",
                                     modifier = Modifier.weight(1f),
-                                )
+                                ) { value ->
+                                    Text(
+                                        value,
+                                        style = type.bodyLarge.copy(
+                                            fontSize = if (base == NumBase.Bin) 13.sp else 17.sp,
+                                            fontWeight = FontWeight(if (selected) 620 else 440),
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = if (selected) colours.onBackground else colours.onSurface.copy(alpha = 0.78f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
 
-                    // Word width + Signed + Bitwise ops row
+                    // Minimal borderless bitwise strip with true alpha right-edge fade
                     Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        0f to Color.Black,
+                                        0.86f to Color.Black,
+                                        1f to Color.Transparent,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                            .horizontalScroll(rememberScrollState())
+                            .padding(end = 24.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        CalcBadgePill(progWordSize.label, highlighted = true) {
+                        MinimalGhostPill(highlighted = true, onClick = {
                             clickHaptic()
                             val entries = WordSize.entries
                             progWordSize = entries[(entries.indexOf(progWordSize) + 1) % entries.size]
                             progCurrent = ProgrammerEngine.mask(progCurrent, progWordSize)
+                        }) {
+                            AnimatedContent(
+                                targetState = progWordSize.label,
+                                transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+                                label = "Word size",
+                            ) { lbl ->
+                                Text(lbl, style = type.labelMedium, color = colours.primary)
+                            }
                         }
-                        CalcBadgePill(if (progSigned) "Signed" else "Unsigned", highlighted = !progSigned) {
+                        MinimalGhostPill(highlighted = !progSigned, onClick = {
                             clickHaptic()
                             progSigned = !progSigned
+                        }) {
+                            AnimatedContent(
+                                targetState = if (progSigned) "Signed" else "Unsigned",
+                                transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+                                label = "Signed mode",
+                            ) { lbl ->
+                                Text(lbl, style = type.labelMedium, color = if (!progSigned) colours.primary else colours.onSurfaceVariant)
+                            }
                         }
                         listOf(
                             "AND" to { applyProgOp(BitOp.And) },
@@ -695,13 +925,16 @@ internal fun CalculatorTab(
                             "<<" to { applyProgOp(BitOp.Shl) },
                             ">>" to { applyProgOp(BitOp.Shr) },
                         ).forEach { (label, action) ->
-                            CalcBadgePill(label, highlighted = progOp?.symbol == label) { action() }
+                            val activeOp = progOp?.symbol == label
+                            MinimalGhostPill(highlighted = activeOp, onClick = action) {
+                                Text(label, style = type.labelMedium, color = if (activeOp) colours.primary else colours.onSurface)
+                            }
                         }
                     }
 
-                    // Programmer hex keypad
-                    val gap = if (compact) 6.dp else 8.dp
-                    val kh = if (compact) 42.dp else 50.dp
+                    // Airy Programmer hex keypad (= anchored bottom-right matching Scientific mode)
+                    val gap = if (compact) 7.dp else 9.dp
+                    val kh = if (compact) 44.dp else 52.dp
                     val progRows = listOf(
                         listOf("A", "B", "C", "AC"),
                         listOf("D", "E", "F", "⌫"),
@@ -717,13 +950,8 @@ internal fun CalculatorTab(
                                 horizontalArrangement = Arrangement.spacedBy(gap),
                             ) {
                                 row.forEach { key ->
-                                    val isHex = key.length == 1 && key[0] in 'A'..'F'
-                                    val isDigit = key.length == 1 && key[0].isDigit()
-                                    val enabled = when {
-                                        isHex -> key[0].digitToInt(16) < progBase.radix
-                                        isDigit -> key[0].digitToInt(16) < progBase.radix
-                                        else -> true
-                                    }
+                                    val isHexOrDigit = key.length == 1 && (key[0] in 'A'..'F' || key[0].isDigit())
+                                    val enabled = if (isHexOrDigit) key[0].digitToInt(16) < progBase.radix else true
                                     val tone = when (key) {
                                         "=" -> KeyTone.Primary
                                         "+", "−", "×", "÷" -> KeyTone.Operator
@@ -774,6 +1002,93 @@ internal fun CalculatorTab(
     }
 }
 
+@Composable
+private fun AnimatedExpressionTokens(
+    expression: String,
+    fontSize: TextUnit,
+    textColour: Color,
+    accentColour: Color,
+    placeholderColour: Color,
+) {
+    val style = MaterialTheme.typography.displaySmall.copy(
+        fontSize = fontSize,
+        lineHeight = fontSize * 1.08f,
+        fontWeight = FontWeight(460),
+        fontFeatureSettings = "tnum",
+        letterSpacing = (-1.0).sp,
+    )
+    if (expression.isEmpty()) {
+        Text("0", style = style, color = placeholderColour, maxLines = 1)
+    } else {
+        Row(verticalAlignment = Alignment.Bottom) {
+            expression.forEachIndexed { idx, ch ->
+                key(idx, ch) {
+                    val progress = remember { Animatable(0f) }
+                    LaunchedEffect(Unit) {
+                        progress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(dampingRatio = 0.76f, stiffness = 560f),
+                        )
+                    }
+                    Text(
+                        text = ch.toString(),
+                        style = style,
+                        color = if (ch in OP_CHARS) accentColour else textColour,
+                        maxLines = 1,
+                        modifier = Modifier.graphicsLayer {
+                            val p = progress.value
+                            alpha = p.coerceIn(0f, 1f)
+                            translationY = (1f - p) * 16.dp.toPx()
+                            scaleX = 0.80f + 0.20f * p
+                            scaleY = 0.80f + 0.20f * p
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MinimalGhostPill(
+    highlighted: Boolean,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val colours = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.92f else 1f,
+        spring(dampingRatio = 0.72f, stiffness = 480f),
+        label = "Ghost pill scale",
+    )
+    val bg by animateColorAsState(
+        targetValue = if (highlighted) colours.primary.copy(alpha = 0.16f) else colours.onSurface.copy(alpha = 0.06f),
+        animationSpec = tween(180),
+        label = "Ghost pill bg",
+    )
+    Box(
+        Modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(GlassPill)
+            .background(bg)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
+}
+
 private enum class KeyTone { Digit, Utility, Operator, Primary }
 
 private data class CalcKeySpec(val label: String, val tone: KeyTone, val onClick: () -> Unit)
@@ -793,8 +1108,8 @@ private fun GlassCalcButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.93f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (pressed && enabled) 0.90f else 1f,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
         label = "Calc key scale",
     )
     val glow by animateFloatAsState(
@@ -802,7 +1117,12 @@ private fun GlassCalcButton(
         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
         label = "Calc key glow",
     )
-    val shape = RoundedCornerShape(22.dp)
+    val enabledAlpha by animateFloatAsState(
+        targetValue = if (enabled) 1f else 0.42f,
+        animationSpec = tween(180),
+        label = "Key enabled alpha",
+    )
+    val shape = RoundedCornerShape(26.dp)
 
     val bgBrush = when (tone) {
         KeyTone.Primary -> Brush.linearGradient(
@@ -813,31 +1133,30 @@ private fun GlassCalcButton(
         )
         KeyTone.Operator -> Brush.linearGradient(
             listOf(
-                colours.primary.copy(alpha = if (isDark) 0.30f else 0.22f),
-                colours.primary.copy(alpha = if (isDark) 0.16f else 0.12f),
+                colours.primary.copy(alpha = if (isDark) 0.24f else 0.18f),
+                colours.primary.copy(alpha = if (isDark) 0.12f else 0.09f),
             ),
         )
         KeyTone.Utility -> Brush.linearGradient(
-            if (isDark) listOf(Color.White.copy(alpha = if (isFrosted) 0.19f else 0.15f), Color.White.copy(alpha = 0.08f))
-            else listOf(Color.White.copy(alpha = 0.86f), colours.surface.copy(alpha = 0.68f)),
+            if (isDark) listOf(Color.White.copy(alpha = if (isFrosted) 0.15f else 0.12f), Color.White.copy(alpha = 0.06f))
+            else listOf(Color.White.copy(alpha = 0.80f), colours.surface.copy(alpha = 0.56f)),
         )
         KeyTone.Digit -> Brush.linearGradient(
-            if (isDark) listOf(Color.White.copy(alpha = if (isFrosted) 0.14f else 0.11f), Color.White.copy(alpha = 0.05f))
-            else listOf(Color.White.copy(alpha = 0.74f), Color.White.copy(alpha = 0.44f)),
+            if (isDark) listOf(Color.White.copy(alpha = if (isFrosted) 0.10f else 0.08f), Color.White.copy(alpha = 0.03f))
+            else listOf(Color.White.copy(alpha = 0.66f), Color.White.copy(alpha = 0.36f)),
         )
     }
     val rimBrush = Brush.linearGradient(
         listOf(
-            Color.White.copy(alpha = if (isDark) (if (tone == KeyTone.Primary) 0.50f else 0.26f) else 0.90f),
-            Color.White.copy(alpha = if (isDark) 0.08f else 0.35f),
-            colours.primary.copy(alpha = if (tone == KeyTone.Operator) 0.36f else 0.10f),
+            Color.White.copy(alpha = if (isDark) (if (tone == KeyTone.Primary) 0.42f else 0.18f) else 0.78f),
+            Color.White.copy(alpha = if (isDark) 0.05f else 0.22f),
+            colours.primary.copy(alpha = if (tone == KeyTone.Operator) 0.28f else 0.06f),
         ),
     )
     val fg = when {
-        !enabled -> colours.onSurfaceVariant.copy(alpha = 0.28f)
+        !enabled -> colours.onSurfaceVariant.copy(alpha = 0.42f)
         tone == KeyTone.Primary -> colours.onPrimary
         tone == KeyTone.Operator -> colours.primary
-        tone == KeyTone.Utility -> if (isDark) colours.onBackground.copy(alpha = 0.92f) else colours.onBackground
         else -> colours.onBackground
     }
 
@@ -846,25 +1165,25 @@ private fun GlassCalcButton(
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
-                alpha = if (enabled) 1f else 0.55f
+                alpha = enabledAlpha
             }
             .drawBehind {
                 if (tone == KeyTone.Primary) {
                     val spread = 3.dp.toPx()
                     drawRoundRect(
-                        color = colours.primary.copy(alpha = if (isDark) 0.22f else 0.16f),
-                        topLeft = Offset(-spread, -spread * 0.6f),
-                        size = androidx.compose.ui.geometry.Size(size.width + spread * 2f, size.height + spread * 1.4f),
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(25.dp.toPx(), 25.dp.toPx()),
+                        color = colours.primary.copy(alpha = if (isDark) 0.20f else 0.14f),
+                        topLeft = Offset(-spread, -spread * 0.5f),
+                        size = Size(size.width + spread * 2f, size.height + spread * 1.2f),
+                        cornerRadius = CornerRadius(29.dp.toPx(), 29.dp.toPx()),
                     )
                 }
             }
             .clip(shape)
             .background(bgBrush)
             .then(
-                if (glow > 0.02f) Modifier.background(Color.White.copy(alpha = 0.18f * glow)) else Modifier,
+                if (glow > 0.02f) Modifier.background(Color.White.copy(alpha = 0.20f * glow)) else Modifier,
             )
-            .border(0.9.dp, rimBrush, shape)
+            .border(0.65.dp, rimBrush, shape)
             .clickable(
                 enabled = enabled,
                 interactionSource = interaction,
@@ -880,11 +1199,11 @@ private fun GlassCalcButton(
                 fontSize = when {
                     label.length >= 2 && compact -> 15.sp
                     label.length >= 2 -> 18.sp
-                    tone == KeyTone.Operator || tone == KeyTone.Primary -> if (compact) 23.sp else 27.sp
+                    tone == KeyTone.Operator || tone == KeyTone.Primary -> if (compact) 23.sp else 28.sp
                     compact -> 20.sp
-                    else -> 24.sp
+                    else -> 25.sp
                 },
-                fontWeight = FontWeight(if (tone == KeyTone.Digit) 480 else 600),
+                fontWeight = FontWeight(if (tone == KeyTone.Digit) 440 else 580),
                 fontFeatureSettings = "tnum",
             ),
             color = fg,
@@ -903,22 +1222,35 @@ private fun SciChipRow(items: List<Pair<String, () -> Unit>>, secondActive: Bool
     ) {
         items.forEachIndexed { idx, (label, onClick) ->
             val highlight = idx == 0 && secondActive
+            val interaction = remember { MutableInteractionSource() }
+            val pressed by interaction.collectIsPressedAsState()
+            val scale by animateFloatAsState(
+                if (pressed) 0.90f else 1f,
+                spring(dampingRatio = 0.72f, stiffness = 480f),
+                label = "Sci chip scale",
+            )
+            val bg by animateColorAsState(
+                if (highlight) colours.primary.copy(alpha = if (isDark) 0.28f else 0.20f)
+                else colours.onSurface.copy(alpha = if (isDark) 0.08f else 0.06f),
+                animationSpec = tween(160),
+                label = "Sci chip bg",
+            )
             Box(
                 Modifier
                     .weight(1f)
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        if (highlight) colours.primary.copy(alpha = if (isDark) 0.30f else 0.22f)
-                        else colours.surface.copy(alpha = if (isDark) 0.54f else 0.72f),
-                    )
-                    .border(
-                        0.8.dp,
-                        if (highlight) colours.primary.copy(alpha = 0.70f)
-                        else colours.outlineVariant.copy(alpha = 0.38f),
-                        RoundedCornerShape(14.dp),
-                    )
-                    .clickable(role = Role.Button, onClick = onClick),
+                    .height(35.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clip(GlassPill)
+                    .background(bg)
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = onClick,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -928,38 +1260,6 @@ private fun SciChipRow(items: List<Pair<String, () -> Unit>>, secondActive: Bool
                     maxLines = 1,
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun CalcBadgePill(label: String, highlighted: Boolean, onClick: () -> Unit) {
-    val colours = MaterialTheme.colorScheme
-    Box(
-        Modifier
-            .clip(GlassPill)
-            .background(if (highlighted) colours.primary.copy(alpha = 0.18f) else colours.onSurface.copy(alpha = 0.08f))
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (highlighted) colours.primary else colours.onSurfaceVariant,
-            maxLines = 1,
-        )
-    }
-}
-
-private fun highlightOperators(expression: String, accent: Color): AnnotatedString = buildAnnotatedString {
-    val ops = setOf('+', '−', '×', '÷', '^', '%', '!')
-    for (c in expression) {
-        if (c in ops) {
-            pushStyle(SpanStyle(color = accent))
-            append(c)
-            pop()
-        } else {
-            append(c)
         }
     }
 }
@@ -983,7 +1283,7 @@ internal fun HistoryOverlaySheet(
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = if (isDark) 0.55f else 0.32f))
+            .background(Color.Black.copy(alpha = if (isDark) 0.52f else 0.28f))
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onDismiss)
             .padding(horizontal = 18.dp, vertical = 72.dp),
         contentAlignment = Alignment.Center,
@@ -991,20 +1291,20 @@ internal fun HistoryOverlaySheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(30.dp))
                 .background(colours.surface.copy(alpha = 0.96f))
                 .border(
-                    1.dp,
+                    0.8.dp,
                     Brush.linearGradient(
                         listOf(
-                            Color.White.copy(alpha = if (isDark) 0.24f else 0.72f),
-                            colours.primary.copy(alpha = 0.24f),
+                            Color.White.copy(alpha = if (isDark) 0.22f else 0.72f),
+                            colours.primary.copy(alpha = 0.20f),
                         ),
                     ),
-                    RoundedCornerShape(28.dp),
+                    RoundedCornerShape(30.dp),
                 )
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
-                .padding(18.dp),
+                .padding(20.dp),
         ) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -1014,7 +1314,9 @@ internal fun HistoryOverlaySheet(
                 Text("History", style = type.headlineSmall, color = colours.onBackground, modifier = Modifier.semantics { heading() })
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (history.isNotEmpty()) {
-                        CalcBadgePill("Clear all", highlighted = false, onClick = onClearAll)
+                        MinimalGhostPill(highlighted = false, onClick = onClearAll) {
+                            Text("Clear all", style = type.labelMedium, color = colours.onSurfaceVariant)
+                        }
                     }
                     Box(
                         Modifier.size(34.dp).clip(CircleShape)
@@ -1038,15 +1340,21 @@ internal fun HistoryOverlaySheet(
                 LazyColumn(
                     Modifier.fillMaxWidth().height(340.dp),
                     contentPadding = PaddingValues(vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     items(sorted, key = { it.id }) { entry ->
+                        val pinColour by animateColorAsState(
+                            if (entry.pinned) colours.primary else colours.onSurfaceVariant,
+                            tween(160),
+                            label = "Pin colour",
+                        )
                         Column(
-                            Modifier.fillMaxWidth()
+                            Modifier
+                                .animateItem()
+                                .fillMaxWidth()
                                 .clip(RoundedCornerShape(18.dp))
-                                .background(colours.onSurface.copy(alpha = 0.06f))
                                 .clickable { onLoadExpression(entry.expression) }
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
                         ) {
                             Row(
                                 Modifier.fillMaxWidth(),
@@ -1062,16 +1370,11 @@ internal fun HistoryOverlaySheet(
                                     modifier = Modifier.weight(1f),
                                 )
                                 if (entry.pinned) {
-                                    Glyph(
-                                        Symbol.Pin,
-                                        "Pinned",
-                                        colours.primary,
-                                        size = 15.dp,
-                                    )
+                                    Glyph(Symbol.Pin, "Pinned", pinColour, size = 14.dp)
                                 }
                             }
                             Row(
-                                Modifier.fillMaxWidth().padding(top = 4.dp),
+                                Modifier.fillMaxWidth().padding(top = 3.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
@@ -1082,15 +1385,16 @@ internal fun HistoryOverlaySheet(
                                     modifier = Modifier.weight(1f).clickable { onInsertResult(entry.result.replace(",", "")) },
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    CalcBadgePill(if (entry.pinned) "Pinned" else "Pin", highlighted = entry.pinned) {
-                                        onTogglePin(entry.id)
+                                    MinimalGhostPill(highlighted = entry.pinned, onClick = { onTogglePin(entry.id) }) {
+                                        Text(if (entry.pinned) "Pinned" else "Pin", style = type.labelMedium, color = pinColour)
                                     }
-                                    CalcBadgePill("Delete", highlighted = false) {
-                                        onDelete(entry.id)
+                                    MinimalGhostPill(highlighted = false, onClick = { onDelete(entry.id) }) {
+                                        Text("Delete", style = type.labelMedium, color = colours.onSurfaceVariant)
                                     }
                                 }
                             }
                         }
+                        HorizontalDivider(color = colours.outlineVariant.copy(alpha = 0.25f))
                     }
                 }
             }

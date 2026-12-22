@@ -1,5 +1,20 @@
 package dev.glisscalc.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -7,18 +22,20 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -34,18 +51,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -74,6 +96,7 @@ import dev.glisscalc.calc.MathEngine
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
+import kotlinx.coroutines.launch
 
 private fun curveColour(index: Int, isDark: Boolean): Color = when (index % 4) {
     0 -> if (isDark) Color(0xFF9BF2DD) else Color(0xFF006B55)
@@ -97,25 +120,37 @@ internal fun GraphTab(
     val isDark = colours.background.luminance() < 0.5f
     val isFrosted = LocalGlassAppearance.current == GlassAppearance.Frosted
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
 
     var graphAngleUnit by remember { mutableStateOf(AngleUnit.Rad) }
-    var viewport by remember { mutableStateOf(GraphViewport()) }
+    val animXMin = remember { Animatable(-8f) }
+    val animXMax = remember { Animatable(8f) }
+    val animYMin = remember { Animatable(-6f) }
+    val animYMax = remember { Animatable(6f) }
+    val viewport = GraphViewport(
+        animXMin.value.toDouble(),
+        animXMax.value.toDouble(),
+        animYMin.value.toDouble(),
+        animYMax.value.toDouble(),
+    )
+
     var traceMode by remember { mutableStateOf(false) }
     var tracePoint by remember { mutableStateOf<Pair<GraphPoint, Int>?>(null) }
     var activeIndex by remember { mutableIntStateOf(0) }
     var presetsOpen by remember { mutableStateOf(false) }
+    var tokensOpen by remember { mutableStateOf(false) }
 
     val safeActiveIndex = activeIndex.coerceIn(0, (functions.size - 1).coerceAtLeast(0))
     val panelBg = if (isFrosted) {
-        colours.surface.copy(alpha = if (isDark) 0.72f else 0.80f)
+        colours.surface.copy(alpha = if (isDark) 0.68f else 0.78f)
     } else {
-        colours.surface.copy(alpha = if (isDark) 0.52f else 0.66f)
+        colours.surface.copy(alpha = if (isDark) 0.44f else 0.58f)
     }
     val rimBrush = Brush.linearGradient(
         listOf(
-            Color.White.copy(alpha = if (isDark) 0.24f else 0.72f),
-            colours.primary.copy(alpha = if (isDark) 0.22f else 0.16f),
-            Color.White.copy(alpha = if (isDark) 0.08f else 0.34f),
+            Color.White.copy(alpha = if (isDark) 0.20f else 0.72f),
+            colours.primary.copy(alpha = if (isDark) 0.16f else 0.12f),
+            Color.White.copy(alpha = if (isDark) 0.05f else 0.28f),
         ),
     )
 
@@ -142,12 +177,21 @@ internal fun GraphTab(
         }
     }
 
+    fun animateViewport(target: GraphViewport) {
+        val spec = tween<Float>(260, easing = FastOutSlowInEasing)
+        scope.launch { animXMin.animateTo(target.xMin.toFloat(), spec) }
+        scope.launch { animXMax.animateTo(target.xMax.toFloat(), spec) }
+        scope.launch { animYMin.animateTo(target.yMin.toFloat(), spec) }
+        scope.launch { animYMax.animateTo(target.yMax.toFloat(), spec) }
+    }
+
     fun zoom(factor: Double) {
+        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         val cx = 0.5 * (viewport.xMin + viewport.xMax)
         val cy = 0.5 * (viewport.yMin + viewport.yMax)
         val halfX = (0.5 * viewport.xSpan * factor).coerceIn(0.25, 500.0)
         val halfY = (0.5 * viewport.ySpan * factor).coerceIn(0.25, 500.0)
-        viewport = GraphViewport(cx - halfX, cx + halfX, cy - halfY, cy + halfY)
+        animateViewport(GraphViewport(cx - halfX, cx + halfX, cy - halfY, cy + halfY))
     }
 
     fun fmtCoord(v: Double): String {
@@ -158,12 +202,12 @@ internal fun GraphTab(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize().navigationBarsPadding(),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = topPadding, bottom = 112.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = topPadding, bottom = 128.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(key = "graph-header") {
             Row(
-                Modifier.fillMaxWidth().padding(start = 4.dp),
+                Modifier.fillMaxWidth().padding(start = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -173,34 +217,53 @@ internal fun GraphTab(
                     color = colours.onBackground,
                     modifier = Modifier.semantics { heading() },
                 )
-                Box(
-                    Modifier.clip(GlassPill)
-                        .background(panelBg)
-                        .border(0.8.dp, rimBrush, GlassPill)
-                        .clickable(role = Role.Button) {
-                            graphAngleUnit = if (graphAngleUnit == AngleUnit.Rad) AngleUnit.Deg else AngleUnit.Rad
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.clip(GlassPill)
+                            .background(colours.onSurface.copy(alpha = if (tokensOpen) 0.16f else 0.07f))
+                            .clickable(role = Role.Button) {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                tokensOpen = !tokensOpen
+                            }
+                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                    ) {
+                        Text("f(x)", style = type.labelMedium, color = if (tokensOpen) colours.primary else colours.onSurfaceVariant)
+                    }
+                    Box(
+                        Modifier.clip(GlassPill)
+                            .background(colours.primary.copy(alpha = 0.15f))
+                            .clickable(role = Role.Button) {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                graphAngleUnit = if (graphAngleUnit == AngleUnit.Rad) AngleUnit.Deg else AngleUnit.Rad
+                            }
+                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                    ) {
+                        AnimatedContent(
+                            targetState = graphAngleUnit.shortLabel,
+                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
+                            label = "Graph angle flip",
+                        ) { lbl ->
+                            Text(lbl, style = type.labelMedium, color = colours.primary)
                         }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                ) {
-                    Text(graphAngleUnit.shortLabel, style = type.labelMedium, color = colours.primary)
+                    }
                 }
             }
         }
 
         item(key = "graph-canvas") {
-            val canvasHeight = if (compact) 232.dp else 312.dp
-            val gridColour = colours.outlineVariant.copy(alpha = if (isDark) 0.34f else 0.50f)
-            val axisColour = colours.onSurface.copy(alpha = if (isDark) 0.62f else 0.58f)
+            val canvasHeight = if (compact) 232.dp else 332.dp
+            val gridColour = colours.outlineVariant.copy(alpha = if (isDark) 0.28f else 0.44f)
+            val axisColour = colours.onSurface.copy(alpha = if (isDark) 0.56f else 0.52f)
             val tickTextColour = if (isDark) 0xFFA5B8CB.toInt() else 0xFF4C6379.toInt()
-            val surfaceBg = if (isDark) Color(0xFF0A1B2C).copy(alpha = 0.86f) else Color(0xFFF7FBFE).copy(alpha = 0.90f)
+            val surfaceBg = if (isDark) Color(0xFF0A1B2C).copy(alpha = 0.80f) else Color(0xFFF7FBFE).copy(alpha = 0.86f)
 
             Box(
                 Modifier.fillMaxWidth()
                     .height(canvasHeight)
-                    .clip(RoundedCornerShape(28.dp))
+                    .clip(RoundedCornerShape(30.dp))
                     .background(surfaceBg)
-                    .border(1.1.dp, rimBrush, RoundedCornerShape(28.dp))
-                    .pointerInput(traceMode, activeFn, viewport, graphAngleUnit) {
+                    .border(0.85.dp, rimBrush, RoundedCornerShape(30.dp))
+                    .pointerInput(traceMode, activeFn, graphAngleUnit) {
                         detectTapGestures { offset ->
                             val targetFn = activeFn ?: return@detectTapGestures
                             val x = viewport.xMin + (offset.x / size.width.coerceAtLeast(1)) * viewport.xSpan
@@ -216,19 +279,32 @@ internal fun GraphTab(
                             if (!traceMode) {
                                 val safeW = size.width.coerceAtLeast(1).toDouble()
                                 val safeH = size.height.coerceAtLeast(1).toDouble()
-                                val dx = -pan.x / safeW * viewport.xSpan
-                                val dy = pan.y / safeH * viewport.ySpan
+                                val curXMin = animXMin.value.toDouble()
+                                val curXMax = animXMax.value.toDouble()
+                                val curYMin = animYMin.value.toDouble()
+                                val curYMax = animYMax.value.toDouble()
+                                val curXS = (curXMax - curXMin).coerceAtLeast(1e-6)
+                                val curYS = (curYMax - curYMin).coerceAtLeast(1e-6)
+                                val dx = -pan.x / safeW * curXS
+                                val dy = pan.y / safeH * curYS
                                 val scale = 1.0 / zoomDelta.coerceIn(0.6f, 1.6f)
-                                val cx = 0.5 * (viewport.xMin + viewport.xMax) + dx
-                                val cy = 0.5 * (viewport.yMin + viewport.yMax) + dy
-                                val halfX = (0.5 * viewport.xSpan * scale).coerceIn(0.25, 500.0)
-                                val halfY = (0.5 * viewport.ySpan * scale).coerceIn(0.25, 500.0)
-                                viewport = GraphViewport(cx - halfX, cx + halfX, cy - halfY, cy + halfY)
+                                val cx = 0.5 * (curXMin + curXMax) + dx
+                                val cy = 0.5 * (curYMin + curYMax) + dy
+                                val halfX = (0.5 * curXS * scale).coerceIn(0.25, 500.0)
+                                val halfY = (0.5 * curYS * scale).coerceIn(0.25, 500.0)
+                                scope.launch {
+                                    animXMin.snapTo((cx - halfX).toFloat())
+                                    animXMax.snapTo((cx + halfX).toFloat())
+                                    animYMin.snapTo((cy - halfY).toFloat())
+                                    animYMax.snapTo((cy + halfY).toFloat())
+                                }
                             } else {
                                 val targetFn = activeFn ?: return@detectTransformGestures
-                                val currX = tracePoint?.first?.x ?: 0.5 * (viewport.xMin + viewport.xMax)
-                                val nextX = (currX + pan.x / size.width.coerceAtLeast(1) * viewport.xSpan)
-                                    .coerceIn(viewport.xMin, viewport.xMax)
+                                val curXMin = animXMin.value.toDouble()
+                                val curXMax = animXMax.value.toDouble()
+                                val currX = tracePoint?.first?.x ?: 0.5 * (curXMin + curXMax)
+                                val nextX = (currX + pan.x / size.width.coerceAtLeast(1) * (curXMax - curXMin))
+                                    .coerceIn(curXMin, curXMax)
                                 val nextY = MathEngine.evaluateDouble(targetFn.expression, nextX, graphAngleUnit)
                                 if (nextY.isFinite()) {
                                     tracePoint = GraphPoint(nextX, nextY) to targetFn.colourIndex
@@ -251,7 +327,6 @@ internal fun GraphTab(
                         isAntiAlias = true
                     }
 
-                    // Vertical gridlines
                     var gx = kotlin.math.ceil(viewport.xMin / xStep) * xStep
                     while (gx <= viewport.xMax) {
                         val px = toPxX(gx)
@@ -263,7 +338,6 @@ internal fun GraphTab(
                         gx += xStep
                     }
 
-                    // Horizontal gridlines
                     var gy = kotlin.math.ceil(viewport.yMin / yStep) * yStep
                     while (gy <= viewport.yMax) {
                         val py = toPxY(gy)
@@ -275,17 +349,15 @@ internal fun GraphTab(
                         gy += yStep
                     }
 
-                    // Main axes
                     if (viewport.yMin <= 0.0 && viewport.yMax >= 0.0) {
                         val y0 = toPxY(0.0)
-                        drawLine(axisColour, Offset(0f, y0), Offset(w, y0), strokeWidth = 2.2f)
+                        drawLine(axisColour, Offset(0f, y0), Offset(w, y0), strokeWidth = 2.0f)
                     }
                     if (viewport.xMin <= 0.0 && viewport.xMax >= 0.0) {
                         val x0 = toPxX(0.0)
-                        drawLine(axisColour, Offset(x0, 0f), Offset(x0, h), strokeWidth = 2.2f)
+                        drawLine(axisColour, Offset(x0, 0f), Offset(x0, h), strokeWidth = 2.0f)
                     }
 
-                    // Function curves with subtle outer halo
                     for ((fn, segments) in sampledCurves) {
                         val c = curveColour(fn.colourIndex, isDark)
                         for (seg in segments) {
@@ -301,12 +373,11 @@ internal fun GraphTab(
                                     path.lineTo(px, py)
                                 }
                             }
-                            drawPath(path, c.copy(alpha = 0.22f), style = Stroke(width = 8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                            drawPath(path, c.copy(alpha = 0.22f), style = Stroke(width = 8.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
                             drawPath(path, c, style = Stroke(width = 3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
                         }
                     }
 
-                    // Roots & extrema markers for active function
                     if (activeFn != null) {
                         val c = curveColour(activeFn.colourIndex, isDark)
                         for (pt in keyPoints) {
@@ -318,7 +389,6 @@ internal fun GraphTab(
                         }
                     }
 
-                    // Active trace reticle
                     val tp = tracePoint
                     if (tp != null) {
                         val (pt, cIdx) = tp
@@ -326,59 +396,68 @@ internal fun GraphTab(
                         val py = toPxY(pt.y)
                         val c = curveColour(cIdx, isDark)
                         if (px in 0f..w && py in 0f..h) {
-                            drawLine(c.copy(alpha = 0.4f), Offset(px, 0f), Offset(px, h), strokeWidth = 1.5f)
-                            drawCircle(c.copy(alpha = 0.30f), radius = 14f, center = Offset(px, py))
+                            drawLine(c.copy(alpha = 0.36f), Offset(px, 0f), Offset(px, h), strokeWidth = 1.4f)
+                            drawCircle(c.copy(alpha = 0.28f), radius = 14f, center = Offset(px, py))
                             drawCircle(c, radius = 6.5f, center = Offset(px, py))
                             drawCircle(colours.background, radius = 2.8f, center = Offset(px, py))
                         }
                     }
                 }
 
-                // Coordinate pill readout
-                val tp = tracePoint
-                if (tp != null) {
-                    val c = curveColour(tp.second, isDark)
-                    Box(
-                        Modifier.align(Alignment.TopStart)
-                            .padding(12.dp)
-                            .clip(GlassPill)
-                            .background(colours.background.copy(alpha = 0.84f))
-                            .border(0.9.dp, c.copy(alpha = 0.65f), GlassPill)
-                            .padding(horizontal = 11.dp, vertical = 5.dp),
-                    ) {
-                        Text(
-                            "(${fmtCoord(tp.first.x)}, ${fmtCoord(tp.first.y)})",
-                            style = type.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = colours.onBackground,
-                        )
+                // Animated coordinate pill
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = tracePoint != null,
+                    enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.85f),
+                    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.85f),
+                    modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
+                ) {
+                    val tp = tracePoint
+                    if (tp != null) {
+                        val c = curveColour(tp.second, isDark)
+                        Box(
+                            Modifier
+                                .clip(GlassPill)
+                                .background(colours.background.copy(alpha = 0.86f))
+                                .border(0.8.dp, c.copy(alpha = 0.65f), GlassPill)
+                                .padding(horizontal = 11.dp, vertical = 5.dp),
+                        ) {
+                            AnimatedContent(
+                                targetState = "(${fmtCoord(tp.first.x)}, ${fmtCoord(tp.first.y)})",
+                                transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(80)) },
+                                label = "Trace coord",
+                            ) { coord ->
+                                Text(coord, style = type.labelMedium.copy(fontFeatureSettings = "tnum"), color = colours.onBackground)
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Control pills
+        // Single consolidated glass control capsule with evenly balanced items
         item(key = "graph-controls") {
             Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Modifier.fillMaxWidth()
+                    .clip(GlassPill)
+                    .background(panelBg)
+                    .border(0.7.dp, rimBrush, GlassPill)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                GraphControlPill("Zoom +", panelBg, rimBrush) { zoom(0.72) }
-                GraphControlPill("Zoom −", panelBg, rimBrush) { zoom(1.38) }
-                GraphControlPill("Reset", panelBg, rimBrush) {
-                    viewport = GraphViewport()
+                CapsuleAction("Zoom +", active = false) { zoom(0.72) }
+                CapsuleAction("Zoom −", active = false) { zoom(1.38) }
+                CapsuleAction("Reset", active = false) {
+                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    animateViewport(GraphViewport())
                     tracePoint = null
                 }
-                GraphControlPill(
-                    label = if (traceMode) "Trace: On" else "Trace",
-                    bg = if (traceMode) colours.primary.copy(alpha = 0.24f) else panelBg,
-                    rim = if (traceMode) Brush.linearGradient(listOf(colours.primary, colours.primary)) else rimBrush,
-                    textColour = if (traceMode) colours.primary else colours.onSurface,
-                ) {
+                CapsuleAction(if (traceMode) "Trace: On" else "Trace", active = traceMode) {
+                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     traceMode = !traceMode
                 }
                 Box {
-                    GraphControlPill("Presets ▾", panelBg, rimBrush) { presetsOpen = true }
+                    CapsuleAction("Presets ▾", active = presetsOpen) { presetsOpen = true }
                     GlassMenu(expanded = presetsOpen, dismiss = { presetsOpen = false }) {
                         GraphEngine.presets.forEach { (expr, label) ->
                             DropdownMenuItem(
@@ -403,34 +482,56 @@ internal fun GraphTab(
             }
         }
 
-        // Quick expression tokens for the selected function
+        // Collapsible quick math token strip with true alpha right-edge fade
         if (activeFn != null) {
             item(key = "graph-tokens") {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                AnimatedVisibility(
+                    visible = tokensOpen,
+                    enter = expandVertically(spring(dampingRatio = 0.84f, stiffness = 440f)) + fadeIn(tween(160)),
+                    exit = shrinkVertically(spring(dampingRatio = 0.88f, stiffness = 480f)) + fadeOut(tween(120)),
                 ) {
-                    listOf("x", "^2", "^", "sin(", "cos(", "tan(", "ln(", "√(", "π", "(", ")").forEach { tok ->
-                        Box(
-                            Modifier.clip(RoundedCornerShape(12.dp))
-                                .background(colours.onSurface.copy(alpha = 0.08f))
-                                .clickable {
-                                    onFunctionsChange(
-                                        functions.mapIndexed { idx, fn ->
-                                            if (idx == safeActiveIndex) fn.copy(expression = fn.expression + tok) else fn
-                                        },
-                                    )
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text(tok, style = type.labelMedium.copy(fontSize = 13.sp), color = colours.primary)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        0f to Color.Black,
+                                        0.86f to Color.Black,
+                                        1f to Color.Transparent,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                            .horizontalScroll(rememberScrollState())
+                            .padding(end = 30.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("x", "^2", "^", "sin(", "cos(", "tan(", "ln(", "√(", "π", "(", ")").forEach { tok ->
+                            Box(
+                                Modifier.clip(GlassPill)
+                                    .background(colours.onSurface.copy(alpha = 0.07f))
+                                    .clickable {
+                                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onFunctionsChange(
+                                            functions.mapIndexed { idx, fn ->
+                                                if (idx == safeActiveIndex) fn.copy(expression = fn.expression + tok) else fn
+                                            },
+                                        )
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                            ) {
+                                Text(tok, style = type.labelMedium.copy(fontSize = 13.sp), color = colours.primary)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Function list
+        // Airy minimal function rows
         item(key = "graph-functions") {
             Column(
                 Modifier.fillMaxWidth(),
@@ -439,25 +540,39 @@ internal fun GraphTab(
                 functions.forEachIndexed { idx, fn ->
                     val c = curveColour(fn.colourIndex, isDark)
                     val selected = idx == safeActiveIndex
+                    val borderCol by animateColorAsState(
+                        if (selected) c.copy(alpha = 0.72f) else Color.Transparent,
+                        tween(180),
+                        label = "Fn border",
+                    )
+                    val dotScale by animateFloatAsState(
+                        if (fn.visible) 1f else 0.78f,
+                        spring(dampingRatio = 0.70f, stiffness = 460f),
+                        label = "Fn dot scale",
+                    )
+                    val dotFill by animateColorAsState(
+                        if (fn.visible) c else Color.Transparent,
+                        tween(160),
+                        label = "Fn dot fill",
+                    )
                     Row(
                         Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(20.dp))
+                            .clip(RoundedCornerShape(22.dp))
                             .background(panelBg)
-                            .border(
-                                width = if (selected) 1.2.dp else 0.8.dp,
-                                color = if (selected) c.copy(alpha = 0.80f) else colours.outlineVariant.copy(alpha = 0.42f),
-                                shape = RoundedCornerShape(20.dp),
-                            )
+                            .border(1.dp, borderCol, RoundedCornerShape(22.dp))
                             .clickable { activeIndex = idx }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        // Visibility swatch dot
                         Box(
-                            Modifier.size(22.dp)
+                            Modifier.size(20.dp)
+                                .graphicsLayer {
+                                    scaleX = dotScale
+                                    scaleY = dotScale
+                                }
                                 .clip(CircleShape)
-                                .background(if (fn.visible) c else Color.Transparent)
+                                .background(dotFill)
                                 .border(2.dp, c, CircleShape)
                                 .clickable(role = Role.Checkbox) {
                                     onFunctionsChange(
@@ -467,11 +582,7 @@ internal fun GraphTab(
                                     )
                                 },
                         )
-                        Text(
-                            "y${idx + 1} =",
-                            style = type.labelMedium.copy(fontSize = 13.sp),
-                            color = c,
-                        )
+                        Text("y${idx + 1} =", style = type.labelMedium.copy(fontSize = 13.sp), color = c)
                         BasicTextField(
                             value = fn.expression,
                             onValueChange = { next ->
@@ -486,13 +597,13 @@ internal fun GraphTab(
                             cursorBrush = SolidColor(c),
                             textStyle = type.bodyLarge.copy(
                                 color = colours.onBackground,
-                                fontWeight = FontWeight(520),
+                                fontWeight = FontWeight(500),
                             ),
                             modifier = Modifier.weight(1f),
                             decorationBox = { inner ->
                                 Box {
                                     if (fn.expression.isEmpty()) {
-                                        Text("e.g. sin(x)", style = type.bodyMedium, color = colours.onSurfaceVariant.copy(alpha = 0.55f))
+                                        Text("e.g. sin(x)", style = type.bodyMedium, color = colours.onSurfaceVariant.copy(alpha = 0.50f))
                                     }
                                     inner()
                                 }
@@ -500,16 +611,16 @@ internal fun GraphTab(
                         )
                         if (functions.size > 1) {
                             Box(
-                                Modifier.size(30.dp)
+                                Modifier.size(28.dp)
                                     .clip(CircleShape)
-                                    .background(colours.onSurface.copy(alpha = 0.08f))
+                                    .background(colours.onSurface.copy(alpha = 0.06f))
                                     .clickable(role = Role.Button) {
                                         onFunctionsChange(functions.filterIndexed { i, _ -> i != idx })
                                         if (activeIndex >= functions.lastIndex) activeIndex = (functions.size - 2).coerceAtLeast(0)
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Glyph(Symbol.Close, "Remove function", colours.onSurfaceVariant, size = 14.dp)
+                                Glyph(Symbol.Close, "Remove function", colours.onSurfaceVariant, size = 13.dp)
                             }
                         }
                     }
@@ -518,9 +629,8 @@ internal fun GraphTab(
                 if (functions.size < 4) {
                     Row(
                         Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(colours.onSurface.copy(alpha = 0.06f))
-                            .border(0.8.dp, colours.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(colours.onSurface.copy(alpha = 0.05f))
                             .clickable(role = Role.Button) {
                                 val nextIdx = functions.size
                                 val nextId = UUID.randomUUID().toString()
@@ -546,20 +656,42 @@ internal fun GraphTab(
 }
 
 @Composable
-private fun GraphControlPill(
-    label: String,
-    bg: Color,
-    rim: Brush,
-    textColour: Color = MaterialTheme.colorScheme.onSurface,
-    onClick: () -> Unit,
-) {
+private fun CapsuleAction(label: String, active: Boolean, onClick: () -> Unit) {
+    val colours = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.92f else 1f,
+        spring(dampingRatio = 0.72f, stiffness = 480f),
+        label = "Capsule action scale",
+    )
+    val bg by animateColorAsState(
+        if (active) colours.primary.copy(alpha = 0.22f) else Color.Transparent,
+        tween(160),
+        label = "Capsule action bg",
+    )
     Box(
-        Modifier.clip(GlassPill)
+        Modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(GlassPill)
             .background(bg)
-            .border(0.8.dp, rim, GlassPill)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 7.dp),
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 7.dp),
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = textColour, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) colours.primary else colours.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
